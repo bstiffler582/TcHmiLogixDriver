@@ -23,7 +23,8 @@ namespace TcHmiLogixDriver
         private readonly ConfigListener configListener = new();
         private readonly ShutdownListener shutdownListener = new();
 
-        private LogixDriverConfig configuration = new();
+        // written under initialize; read from symbol loads on driver threads
+        private volatile LogixDriverConfig configuration = new();
 
         // Shared between request handling and driver connection events (raised on driver monitor
         // threads). Published by reference swap; drivers and symbolProvider are never mutated after
@@ -37,6 +38,16 @@ namespace TcHmiLogixDriver
         private readonly SemaphoreSlim symbolsGate = new(1, 1);
         // 1 while a ListSymbols-triggered mapping refresh is running
         private int refreshingMappings;
+
+        // Cancelled first thing on shutdown: aborts connect attempts and waits on the gates, and
+        // stops new work, so the container process can exit (and release the native DLL) quickly.
+        private readonly CancellationTokenSource shutdown = new();
+        // How long shutdown waits on each of: an in-progress create, and driver disposal.
+        private static readonly TimeSpan ShutdownWait = TimeSpan.FromSeconds(2);
+
+        // Disposal of replaced drivers, which runs in the background (see RetireDrivers).
+        private readonly object retiringLock = new();
+        private Task retiring = Task.CompletedTask;
 
         private static bool IsEngineering => TcHmiApplication.Path.Contains(".engineering_servers");
 
@@ -76,25 +87,45 @@ namespace TcHmiLogixDriver
             if (e.Path != "Targets")
                 return;
 
-            var config = await TcHmiApplication.AsyncHost.GetConfigValueAsync(TcHmiApplication.Context, "Targets");
-
-            var targets = new Dictionary<string, TargetConfig>();
-            foreach (var target in config.Keys)
+            // Wait rather than skip: a config change arriving mid-create must still be applied.
+            // The config is read under the lock so the last pass to run applies the latest one,
+            // and an unchanged config doesn't tear down connected drivers.
+            try
             {
-                var targetConfig = TcHmiJsonSerializer.Deserialize<TargetConfig>(config[target].ToJson(), false);
-                targets.Add(target, targetConfig);
+                await initialize.WaitAsync(shutdown.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
             }
 
-            configuration = new LogixDriverConfig(targets);
-            await CreateDriversAsync();
+            try
+            {
+                var config = await TcHmiApplication.AsyncHost.GetConfigValueAsync(TcHmiApplication.Context, "Targets");
+
+                var targets = new Dictionary<string, TargetConfig>();
+                foreach (var target in config.Keys)
+                {
+                    var targetConfig = TcHmiJsonSerializer.Deserialize<TargetConfig>(config[target].ToJson(), false);
+                    targets.Add(target, targetConfig);
+                }
+
+                var newConfig = new LogixDriverConfig(targets);
+                if (newConfig.Equals(configuration))
+                    return;
+
+                configuration = newConfig;
+                await CreateDriversAsync(shutdown.Token);
+            }
+            finally
+            {
+                initialize.Release();
+            }
         }
 
-        private async Task CreateDriversAsync()
+        // Caller must hold initialize.
+        private async Task CreateDriversAsync(CancellationToken token)
         {
-            // Wait rather than skip: a config change arriving mid-create must still be applied.
-            // Each pass reads the latest configuration.
-            await initialize.WaitAsync();
-
             try
             {
                 var newDrivers = new Dictionary<string, IDriver>();
@@ -120,12 +151,25 @@ namespace TcHmiLogixDriver
                 }
 
                 IEnumerable<IDriver> oldDrivers;
-                await symbolsGate.WaitAsync();
+                DynamicSymbolsProvider oldSymbols;
+                // A symbol load holds symbolsGate for a whole tag read, which can't be cancelled;
+                // waiting for it can. The new drivers haven't connected yet, so disposing them is instant.
+                try
+                {
+                    await symbolsGate.WaitAsync(token);
+                }
+                catch (OperationCanceledException)
+                {
+                    foreach (var driver in newDrivers.Values)
+                        driver.Dispose();
+                    throw;
+                }
                 try
                 {
                     // Publish before connecting so the connection events below are recognised as current.
                     // Under symbolsGate so an in-progress symbol load for an old driver can't publish afterwards.
                     oldDrivers = drivers.Values;
+                    oldSymbols = symbolProvider;
                     diagnostics = newDiagnostics;
                     symbolProvider = new DynamicSymbolsProvider();
                     drivers = newDrivers;
@@ -135,22 +179,23 @@ namespace TcHmiLogixDriver
                     symbolsGate.Release();
                 }
 
-                DriverCleanup(oldDrivers);
+                RetireDrivers(oldDrivers, oldSymbols);
 
                 foreach (var driver in newDrivers.Values)
                     driver.ConnectionStateChanged += DriverConnectionStateChanged;
 
                 // Symbols load from the Connected event (subscribed above, before any transition can happen),
-                // and a failed first attempt is retried by the driver's reconnect loop.
-                await Task.WhenAll(newDrivers.Values.Select(d => d.TryConnectAsync()));
+                // and a failed first attempt is retried by the driver's reconnect loop. Cancelled by shutdown,
+                // which would otherwise wait for an unreachable controller's probe to time out.
+                await Task.WhenAll(newDrivers.Values.Select(d => d.TryConnectAsync(token)));
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                // shutting down
             }
             catch (Exception ex)
             {
                 await TcHmiAsyncLogger.SendAsync(Severity.Error, $"{ex.Message}\n{ex.StackTrace}", []);
-            }
-            finally
-            {
-                initialize.Release();
             }
         }
 
@@ -160,7 +205,15 @@ namespace TcHmiLogixDriver
         {
             var targetName = driver.Target.Name;
 
-            await symbolsGate.WaitAsync();
+            try
+            {
+                await symbolsGate.WaitAsync(shutdown.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
             try
             {
                 // Outside engineering the tag tree is loaded once; in engineering it's reloaded on every
@@ -193,6 +246,10 @@ namespace TcHmiLogixDriver
 
                 if (current.TryGetValue(targetName, out var oldSymbol))
                     (oldSymbol as LogixSymbol)?.Dispose();
+            }
+            // the driver was disposed underneath the tag read by shutdown or a config change
+            catch (Exception) when (shutdown.IsCancellationRequested || !IsCurrent(driver))
+            {
             }
             catch (Exception ex)
             {
@@ -264,7 +321,14 @@ namespace TcHmiLogixDriver
             try
             {
                 foreach (var symbol in symbols)
+                {
+                    if (shutdown.IsCancellationRequested)
+                        return;
                     await symbol.UpdateMappedSymbolsAsync();
+                }
+            }
+            catch (Exception) when (shutdown.IsCancellationRequested)
+            {
             }
             catch (Exception ex)
             {
@@ -276,13 +340,32 @@ namespace TcHmiLogixDriver
             }
         }
 
-        private void DriverCleanup(IEnumerable<IDriver> toClean)
+        // Disposes replaced drivers (and the symbols that used them) in the background, all at once.
+        // Driver.Dispose blocks until in-flight PLC operations finish, for up to 5 s each: against an
+        // unreachable controller a reconnect probe is usually in flight. It must not hold the locks.
+        private void RetireDrivers(IEnumerable<IDriver> toRetire, IEnumerable<KeyValuePair<string, Symbol>> symbols)
         {
-            foreach (var driver in toClean)
+            foreach (var symbol in symbols)
+                (symbol.Value as LogixSymbol)?.Dispose();
+
+            var disposals = toRetire.Select(driver =>
             {
                 driver.ConnectionStateChanged -= DriverConnectionStateChanged;
-                driver.Dispose();
-            }
+                return Task.Run(() =>
+                {
+                    try
+                    {
+                        driver.Dispose();
+                    }
+                    catch (Exception ex)
+                    {
+                        _ = TcHmiAsyncLogger.SendAsync(Severity.Warning, $"Disposing driver {driver.Target.Name} failed: {ex.Message}", []);
+                    }
+                });
+            }).ToList();
+
+            lock (retiringLock)
+                retiring = Task.WhenAll(disposals.Append(retiring));
         }
 
         // cleanup
@@ -292,14 +375,39 @@ namespace TcHmiLogixDriver
             configListener.OnChangeAsync -= OnConfigChangeAsync;
             shutdownListener.OnShutdownAsync -= OnShutdownAsync;
 
-            // don't tear drivers down underneath an in-progress create
-            await initialize.WaitAsync();
+            await shutdown.CancelAsync();
 
-            var toClean = drivers.Values;
-            drivers = new Dictionary<string, IDriver>();
-            DriverCleanup(toClean);
+            // Once cancelled, an in-progress create finishes almost at once; bounded anyway so it can't
+            // hold up the exit. If it's still running, a create that publishes after this point only
+            // leaves drivers that never connect (their connect is cancelled), and the process is exiting.
+            var locked = await initialize.WaitAsync(ShutdownWait);
+            try
+            {
+                // symbolsGate isn't taken: a symbol load can hold it for a whole tag read. Loads check
+                // IsCurrent under it, and nothing is current after this.
+                var toClean = drivers.Values;
+                var oldSymbols = symbolProvider;
+                drivers = new Dictionary<string, IDriver>();
+                symbolProvider = new DynamicSymbolsProvider();
+                RetireDrivers(toClean, oldSymbols);
+            }
+            finally
+            {
+                if (locked)
+                    initialize.Release();
+            }
 
-            initialize.Dispose();
+            // Give drivers a moment to close their PLC connections cleanly, but don't wait out a
+            // stuck native operation: the process exiting releases everything anyway.
+            Task pending;
+            lock (retiringLock)
+                pending = retiring;
+
+            if (await Task.WhenAny(pending, Task.Delay(ShutdownWait)) != pending)
+                await TcHmiAsyncLogger.SendAsync(Severity.Warning, $"Drivers still disposing after {ShutdownWait.TotalSeconds} s; shutting down anyway.", []);
+
+            // The semaphores and the token source aren't disposed: a late config change or symbol
+            // load may still touch them, and they hold no unmanaged resources in this usage.
         }
     }
 }

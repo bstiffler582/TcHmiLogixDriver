@@ -8,3 +8,4 @@ json-schema.org/
 /LogixDriver/Test/OfflineTags.json
 /LogixDriver/Test/OfflineUdts.json
 release/
+/debug.log

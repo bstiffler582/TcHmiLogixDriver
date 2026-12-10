@@ -27,7 +27,9 @@ namespace TcHmiLogixDriver.Logix
                     return ToValue(primitive, ReadPrimitive(buffer, primitive, offset, bitOffset));
 
                 case StringType stringType:
-                    return ReadString(buffer, stringType, offset);
+                    var text = ReadString(buffer, stringType, offset);
+                    var nul = text.IndexOf('\0');
+                    return nul < 0 ? text : text.Substring(0, nul);
 
                 case StructType structType:
                     var members = new Value();

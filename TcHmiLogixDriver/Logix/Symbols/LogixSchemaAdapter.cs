@@ -25,7 +25,7 @@ namespace TcHmiLogixDriver.Logix.Symbols
             {
                 switch (node)
                 {
-                    case TagInfo tag when !tag.Name.StartsWith("__DEFVAL_"):
+                    case TagInfo tag when !tag.Name.StartsWith("__DEFVAL_") && IsBrowsable(tag.Type):
                         properties.Add(tag.Name, builder.TypeSchema(tag.Type).Schema);
                         break;
                     case ProgramInfo program:
@@ -42,6 +42,9 @@ namespace TcHmiLogixDriver.Logix.Symbols
 
             return new JsonSchemaValue(root, nodes.Count > 0);
         }
+
+        // a type whose template the controller refused is left out of the browser entirely
+        private static bool IsBrowsable(TypeRef type) => type.ElementType is not UnresolvedType;
 
         /// <summary>
         /// Builds instance schemas, adding each named type (structures, arrays, programs) to the
@@ -83,7 +86,7 @@ namespace TcHmiLogixDriver.Logix.Symbols
                     StructType structType => (structType.Name, Define(structType.Name, () =>
                     {
                         var members = new Value();
-                        foreach (var member in structType.Members)
+                        foreach (var member in structType.Members.Where(m => IsBrowsable(m.Type)))
                             members.Add(member.Name, TypeSchema(member.Type).Schema);
                         return new Value { { "type", "object" }, { "properties", members } };
                     })),
@@ -99,7 +102,7 @@ namespace TcHmiLogixDriver.Logix.Symbols
                 return Define(program.Name, () =>
                 {
                     var tags = new Value();
-                    foreach (var tag in program.Tags!)
+                    foreach (var tag in program.Tags!.Where(t => IsBrowsable(t.Type)))
                         tags.Add(tag.Name, TypeSchema(tag.Type).Schema);
                     return new Value { { "type", "object" }, { "allowMapping", false }, { "properties", tags } };
                 });

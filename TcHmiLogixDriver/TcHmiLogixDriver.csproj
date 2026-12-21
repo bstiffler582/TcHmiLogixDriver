@@ -79,6 +79,50 @@
 		<PackageOutputPath>..\release</PackageOutputPath>
 	</PropertyGroup>
 
+	<!--
+		The HMI SDK packs the build output only under runtimes\<host OS>-x64 (win-x64 when packing on Windows).
+		The output is platform-neutral (libplctag.NativeImport embeds the native libplctag binaries for
+		win/linux/osx and extracts the right one at runtime), so pack the same files for additional RIDs.
+		Separate several RIDs with ';', e.g. linux-x64;linux-arm64.
+	-->
+	<PropertyGroup>
+		<TcHmiAdditionalRuntimeIdentifiers>linux-x64;linux-arm64</TcHmiAdditionalRuntimeIdentifiers>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<TcHmiAdditionalRuntimeIdentifier Include="$(TcHmiAdditionalRuntimeIdentifiers)" />
+	</ItemGroup>
+
+	<!-- Runs once per additional RID (target batching), after the SDK has added the host RID's files. -->
+	<Target Name="TcHmiAddAdditionalRuntimePackageFiles" AfterTargets="TcHmiAddPackageFiles" Outputs="%(TcHmiAdditionalRuntimeIdentifier.Identity)">
+		<PropertyGroup>
+			<_TcHmiAdditionalRid>%(TcHmiAdditionalRuntimeIdentifier.Identity)</_TcHmiAdditionalRid>
+		</PropertyGroup>
+
+		<ItemGroup Condition="'runtimes\$(_TcHmiAdditionalRid)' != '$(BuildOutputTargetFolder)'">
+			<_PackageFiles Include="$(TargetDir)**" Exclude="**\*.pdb">
+				<BuildAction>None</BuildAction>
+				<CopyToOutputDirectory>Never</CopyToOutputDirectory>
+				<Pack>true</Pack>
+				<PackagePath>runtimes\$(_TcHmiAdditionalRid)\$(TargetFramework)</PackagePath>
+			</_PackageFiles>
+		</ItemGroup>
+	</Target>
+
+	<!--
+		The HMI SDK packs everything under $(TargetDir), so stale files from earlier builds (e.g. a bin\<Config>\any\
+		folder from a RID-specific build) would end up in the package. Empty the output folder before the build that
+		Pack triggers, so the package contains only this build's output. Skipped in the SDK's second Pack pass
+		(NuspecFile set), which reuses the files of the first pass. Runs for both 'dotnet pack' and Visual Studio Pack.
+	-->
+	<PropertyGroup>
+		<BeforePack>TcHmiCleanOutputBeforePack;$(BeforePack)</BeforePack>
+	</PropertyGroup>
+
+	<Target Name="TcHmiCleanOutputBeforePack" Condition="'$(NuspecFile)'=='' AND '$(NoBuild)'!='true'">
+		<RemoveDir Directories="$(TargetDir)" Condition="'$(TargetDir)'!='' AND Exists('$(TargetDir)')" />
+	</Target>
+
 	<PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
 	  <IsPublishable>False</IsPublishable>
 	  <DebugType>embedded</DebugType>
